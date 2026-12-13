@@ -8,6 +8,8 @@ SOURCE="$BUILD/nob.kt"
 TEMP="$BUILD/nob.kt.$$.tmp"
 JAR="$BUILD/nob.jar"
 VERSION="$BUILD/kotlin-version"
+IDENTITY="$BUILD/compiler-identity.sha256"
+IDENTITY_TEMP="$BUILD/compiler-identity.$$.tmp"
 
 KOTLINC=${KOTLINC:-$(command -v kotlinc || true)}
 JAVA=${JAVA:-$(command -v java || true)}
@@ -21,7 +23,7 @@ if [ -z "$JAVA" ]; then
     exit 1
 fi
 
-KOTLINC_REAL=$(realpath "$KOTLINC")
+KOTLINC_REAL=$(realpath "$(command -v "$KOTLINC")")
 KOTLIN_HOME=$(dirname "$(dirname "$KOTLINC_REAL")")
 KOTLIN_LIB=""
 for candidate in "$KOTLIN_HOME/lib" "$KOTLIN_HOME/libexec/lib"; do
@@ -38,7 +40,7 @@ fi
 mkdir -p "$BUILD"
 LOCK="$BUILD/bootstrap.lock"
 while ! mkdir "$LOCK" 2>/dev/null; do sleep 1; done
-trap 'rm -f "$TEMP"; rmdir "$LOCK" 2>/dev/null || true' EXIT HUP INT TERM
+trap 'rm -f "$TEMP" "$IDENTITY_TEMP"; rmdir "$LOCK" 2>/dev/null || true' EXIT HUP INT TERM
 awk 'found { print } /^__NOB_KOTLIN_SOURCE__$/ { found = 1 }' "$0" > "$TEMP"
 if [ ! -f "$SOURCE" ] || ! cmp -s "$TEMP" "$SOURCE"; then
     mv "$TEMP" "$SOURCE"
@@ -46,7 +48,42 @@ else
     rm -f "$TEMP"
 fi
 
-KOTLIN_VERSION=$($KOTLINC -version 2>&1)
+# Cache the expensive compiler JVM startup, not file timestamps. Hashing the
+# installation catches replacements even when versions and mtimes are unchanged.
+COMPILER_CHANGED=1
+INSTALLATION_CHANGED=0
+HASH_AVAILABLE=0
+if command -v sha256sum >/dev/null 2>&1; then
+    compiler_hash() { sha256sum "$@"; }
+    HASH_AVAILABLE=1
+elif command -v shasum >/dev/null 2>&1; then
+    compiler_hash() { shasum -a 256 "$@"; }
+    HASH_AVAILABLE=1
+fi
+if [ "$HASH_AVAILABLE" -eq 1 ]; then
+    INSTALLATION_CHANGED=1
+    {
+        printf '%s\n' "$JAVA" "${JAVA_HOME-}" "${JAVACMD-}" "${JAVA_OPTS-}" "${KOTLIN_OPTS-}" \
+            "${JAVA_TOOL_OPTIONS-}" "${JDK_JAVA_OPTIONS-}" "${_JAVA_OPTIONS-}"
+        compiler_hash "$KOTLINC_REAL" "$KOTLIN_LIB"/*.jar
+        JAVA_REAL=$(realpath "$(command -v "$JAVA")")
+        compiler_hash "$JAVA_REAL"
+        if [ -n "${JAVACMD-}" ]; then compiler_hash "$(command -v "$JAVACMD")"; fi
+        if [ -f "${JAVA_HOME-}/bin/java" ]; then compiler_hash "$JAVA_HOME/bin/java"; fi
+        for release in "$(dirname "$(dirname "$JAVA_REAL")")/release" "${JAVA_HOME-}/release"; do
+            if [ -f "$release" ]; then compiler_hash "$release"; fi
+        done
+    } > "$IDENTITY_TEMP"
+    if [ -f "$IDENTITY" ] && [ -f "$VERSION" ] && cmp -s "$IDENTITY_TEMP" "$IDENTITY"; then
+        COMPILER_CHANGED=0
+        INSTALLATION_CHANGED=0
+    fi
+fi
+if [ "$COMPILER_CHANGED" -eq 0 ]; then
+    KOTLIN_VERSION=$(cat "$VERSION")
+else
+    KOTLIN_VERSION=$("$KOTLINC" -version 2>&1)
+fi
 COMPILER_VERSION=$(printf '%s\n' "$KOTLIN_VERSION" | sed -n 's/.*kotlinc-jvm \([^ ]*\).*/\1/p')
 BUILD_TOOLS_API="$BUILD/kotlin-build-tools-api-$COMPILER_VERSION.jar"
 if [ ! -f "$BUILD_TOOLS_API" ]; then
@@ -56,7 +93,7 @@ if [ ! -f "$BUILD_TOOLS_API" ]; then
         -o "$TEMP"
     mv "$TEMP" "$BUILD_TOOLS_API"
 fi
-if [ ! -f "$JAR" ] || [ "$SOURCE" -nt "$JAR" ] || [ ! -f "$VERSION" ] || ! cmp -s "$VERSION" - <<EOF
+if [ "$INSTALLATION_CHANGED" -eq 1 ] || [ ! -f "$JAR" ] || [ "$SOURCE" -nt "$JAR" ] || [ ! -f "$VERSION" ] || ! cmp -s "$VERSION" - <<EOF
 $KOTLIN_VERSION
 EOF
 then
@@ -64,6 +101,7 @@ then
     "$KOTLINC" "$SOURCE" -classpath "$KOTLIN_LIB/kotlin-compiler.jar:$KOTLIN_LIB/kotlin-daemon.jar:$KOTLIN_LIB/kotlin-daemon-client.jar:$BUILD_TOOLS_API" -include-runtime -d "$JAR"
     printf '%s\n' "$KOTLIN_VERSION" > "$VERSION"
 fi
+if [ "$HASH_AVAILABLE" -eq 1 ]; then mv "$IDENTITY_TEMP" "$IDENTITY"; fi
 
 rmdir "$LOCK"
 trap - EXIT HUP INT TERM
@@ -545,6 +583,7 @@ class Build private constructor(private val modules: Map<String, Module>) {
         effective.forEach(::text)
         input(module.config)
         dependencies.distinct().sorted().forEach(::input)
+        input(Path.of(kotlinc()).toRealPath())
         input(kotlinLib())
         input(Path.of(System.getProperty("nob.buildToolsApi")))
         text(jdk(module).toString())
