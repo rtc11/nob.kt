@@ -11,7 +11,7 @@ import org.jetbrains.kotlin.daemon.common.*
 import org.w3c.dom.*
 
 const val DEBUG = false
-const val INFO = false
+const val INFO = true
 
 fun main(args: Array<String>) {
     val start_time = System.nanoTime()
@@ -22,7 +22,7 @@ fun main(args: Array<String>) {
         src = "example"
         libs = setOf(
             Lib.of("io.ktor:ktor-server-netty:3.2.2"),
-            Lib.of("org.slf4j:slf4j-simple:2.0.17"),
+            // Lib.of("org.slf4j:slf4j-simple:2.0.17"),
         )
     }
 
@@ -330,7 +330,7 @@ class Nob(val opts: Opts) {
 
 data class Opts(
     var jvm_version: Int = 21,
-    var kotlin_version: String = "2.2.0",
+    var kotlin_version: String = "2.2.21",
     var kotlin_home: Path = Paths.get(System.getenv("KOTLIN_LIB")),
     var backend_threads: Int = 0, // run codegen with N thread per processor (Default 1)
     var verbose: Boolean = false,
@@ -780,7 +780,8 @@ class MavenResolver {
     private fun find_prop(prop_name: String, pom: Document): String? {
         val props = get_props(pom)
         val value = props[prop_name]
-        if (value != null) return value.takeIf { !it.matches(Regex("""\$\{(.+?)}""")) } ?: find_prop(value.substringAfter("\${").substringBefore("}"), pom)
+        if (value != null) return value.takeIf { !it.matches(Regex("""\$\{(.+?)}""")) } 
+            ?: find_prop(value.substringAfter("\${").substringBefore("}"), pom)
         val parent_lib = get_parent_lib(pom)
         if (parent_lib != null) {
             get_doc(parent_lib)?.let { doc ->
@@ -833,7 +834,7 @@ class MavenResolver {
 
     private fun resolve_property_lazy(prop: String?, pom: Document): String? {
         if (prop == null) return null
-      when (prop) {
+        when (prop) {
             "\${project.version}" -> return pom.getElementsByTagName("project").item(0)?.let { it as Element }?.get_direct_child("version")?.textContent?.trim() ?: pom.getElementsByTagName("parent").item(0)?.let { it as? Element }?.get("version")
             "\${project.groupId}" -> return pom.getElementsByTagName("project").item(0)?.let { it as Element }?.get_direct_child("groupId")?.textContent?.trim() ?: pom.getElementsByTagName("parent").item(0)?.let { it as? Element }?.get("groupId")
             "\${project.artifactId}" -> return pom.getElementsByTagName("project").item(0)?.let { it as Element }?.get_direct_child("artifactId")?.textContent?.trim()

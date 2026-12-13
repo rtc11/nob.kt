@@ -1,21 +1,20 @@
 ![nob.kt logo](logo.svg)
 
-# nob.kt - NoBuild for Kotlin
 This is inspired by the header only library version for C [https://github.com/tsoding/nob.h](https://github.com/tsoding/nob.h)
 
 Build your Kotlin project with kotlin.
 
-# Features
+## Features
 - Builds itself automatically
 - Uses a kotlin daemon for faster compilation
 - Resolves maven and gradle dependencies
 - Supports your own test runner and junit
 
-# Setup
+## Setup
 - clone `nob` and `nob.kt` into your project.
 - ensure `KOTLIN_LIB` is on your PATH pointing to the kotlinc/lib with kotlin-stdlib.jar, kotlin-compiler.jar, etc
 
-# Usage
+## Usage
 Bootstrap nob.kt
 > ./nob
 
