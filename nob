@@ -1,20 +1,1183 @@
 #!/bin/sh
+# Self-hosting launcher. Kotlin source is embedded after __NOB_KOTLIN_SOURCE__.
+set -eu
 
-set -e
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUILD="$ROOT/.nob"
+SOURCE="$BUILD/nob.kt"
+TEMP="$BUILD/nob.kt.$$.tmp"
+JAR="$BUILD/nob.jar"
+VERSION="$BUILD/kotlin-version"
 
-# kotlin-stdlib.jar kotlin-compiler.jar kotlin-daemon-client.jar kotlin-daemon.jar
-if [ -z "$KOTLIN_LIB" ]; then
-    echo "environment variable '$KOTLIN_LIB' is missing" 
+KOTLINC=${KOTLINC:-$(command -v kotlinc || true)}
+JAVA=${JAVA:-$(command -v java || true)}
+
+if [ -z "$KOTLINC" ]; then
+    echo "nob: Kotlin compiler not found; install Kotlin or set KOTLINC" >&2
+    exit 1
+fi
+if [ -z "$JAVA" ]; then
+    echo "nob: Java runtime not found; install a JDK or set JAVA" >&2
     exit 1
 fi
 
-mkdir -p out/nob
-
-if [ ! -f out/nob/NobKt.class ]; then
-    echo "[INFO] bootstrapping nob.kt"
-    kotlinc nob.kt -cp "$KOTLIN_LIB/kotlin-stdlib.jar:$KOTLIN_LIB/kotlin-compiler.jar:$KOTLIN_LIB/kotlin-daemon.jar:$KOTLIN_LIB/kotlin-daemon-client.jar" -d out
+KOTLINC_REAL=$(realpath "$KOTLINC")
+KOTLIN_HOME=$(dirname "$(dirname "$KOTLINC_REAL")")
+KOTLIN_LIB=""
+for candidate in "$KOTLIN_HOME/lib" "$KOTLIN_HOME/libexec/lib"; do
+    if [ -f "$candidate/kotlin-compiler.jar" ] && [ -f "$candidate/kotlin-daemon.jar" ] && [ -f "$candidate/kotlin-daemon-client.jar" ]; then
+        KOTLIN_LIB=$candidate
+        break
+    fi
+done
+if [ -z "$KOTLIN_LIB" ]; then
+    echo "nob: Kotlin daemon libraries not found near $KOTLINC_REAL" >&2
+    exit 1
 fi
 
-java -cp "out:$KOTLIN_LIB/*" nob.NobKt $@
-# java -XX:StartFlightRecording=duration=60s,filename=rec.jfr -cp "out:$LIBS" nob.NobKt $@
+mkdir -p "$BUILD"
+LOCK="$BUILD/bootstrap.lock"
+while ! mkdir "$LOCK" 2>/dev/null; do sleep 1; done
+trap 'rm -f "$TEMP"; rmdir "$LOCK" 2>/dev/null || true' EXIT HUP INT TERM
+awk 'found { print } /^__NOB_KOTLIN_SOURCE__$/ { found = 1 }' "$0" > "$TEMP"
+if [ ! -f "$SOURCE" ] || ! cmp -s "$TEMP" "$SOURCE"; then
+    mv "$TEMP" "$SOURCE"
+else
+    rm -f "$TEMP"
+fi
 
+KOTLIN_VERSION=$($KOTLINC -version 2>&1)
+if [ ! -f "$JAR" ] || [ "$SOURCE" -nt "$JAR" ] || [ ! -f "$VERSION" ] || ! cmp -s "$VERSION" - <<EOF
+$KOTLIN_VERSION
+EOF
+then
+    echo "nob: bootstrapping with $KOTLIN_VERSION"
+    "$KOTLINC" "$SOURCE" -classpath "$KOTLIN_LIB/kotlin-compiler.jar:$KOTLIN_LIB/kotlin-daemon.jar:$KOTLIN_LIB/kotlin-daemon-client.jar" -include-runtime -d "$JAR"
+    printf '%s\n' "$KOTLIN_VERSION" > "$VERSION"
+fi
+
+rmdir "$LOCK"
+trap - EXIT HUP INT TERM
+exec "$JAVA" -cp "$JAR:$KOTLIN_LIB/*" NobKt "$@"
+__NOB_KOTLIN_SOURCE__
+import java.io.File
+import java.io.PrintWriter
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Base64
+import java.util.jar.Attributes
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
+import java.util.jar.Manifest
+import java.util.zip.ZipFile
+import java.security.MessageDigest
+import javax.xml.parsers.DocumentBuilderFactory
+import org.jetbrains.kotlin.cli.common.messages.MessageRenderer
+import org.jetbrains.kotlin.cli.common.messages.PrintingMessageCollector
+import org.jetbrains.kotlin.daemon.client.KotlinCompilerClient
+import org.jetbrains.kotlin.daemon.common.CompilerId
+import org.jetbrains.kotlin.daemon.common.CompilerMode
+import org.jetbrains.kotlin.daemon.common.CompileService
+import org.jetbrains.kotlin.daemon.common.DaemonJVMOptions
+import org.jetbrains.kotlin.daemon.common.DaemonOptions
+import org.jetbrains.kotlin.daemon.client.DaemonReportMessage
+import org.jetbrains.kotlin.daemon.client.DaemonReportingTargets
+import org.jetbrains.kotlin.daemon.common.ReportSeverity
+import kotlin.io.path.createDirectories
+import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
+import kotlin.io.path.name
+
+private val root = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize()
+private val cache = Path.of(System.getProperty("user.home"), ".cache", "nob")
+private val http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build()
+
+fun main(args: Array<String>) {
+    val result = runCatching { Build.discover().execute(args) }
+    result.exceptionOrNull()?.printStackTrace()
+    System.exit(if (result.isSuccess) 0 else 1) // Daemon RMI client threads outlive compilation sessions.
+}
+
+class Build private constructor(private val modules: Map<String, Module>) {
+    private val defaultRepositories = listOf("https://repo.maven.apache.org/maven2")
+    private val junitConsole = Coordinate("org.junit.platform", "junit-platform-console-standalone", "1.12.2")
+    private val classpathCache = mutableMapOf<Triple<String, Boolean, Boolean>, List<Path>>()
+    private val moduleJdks = mutableMapOf<String, Path>()
+    private fun jdk(module: Module): Path = moduleJdks.getOrPut(module.name) { selectJdk(module) }
+    private val classpathCacheVersion = "4"
+
+    companion object {
+        private val ignoredDirectories = setOf(".git", ".gradle", ".nob", "build", "out", "node_modules")
+
+        fun discover(): Build {
+            val configs = Files.walk(root).use { files ->
+                files.filter { it.fileName.toString().endsWith(".nob") && it.parent.fileName.toString() !in ignoredDirectories }
+                    .filter { path -> path.iterator().asSequence().none { it.fileName.toString() in ignoredDirectories } }
+                    .toList()
+            }
+            require(configs.isNotEmpty()) { "no .nob files found below $root" }
+            val modules = linkedMapOf<String, Module>()
+            configs.forEach { config ->
+                val module = Module.read(config)
+                val previous = modules.put(module.name, module)
+                require(previous == null) { "duplicate module '${module.name}': ${previous?.config} and $config" }
+            }
+            return Build(modules)
+        }
+    }
+
+    fun execute(args: Array<String>) {
+        when (val command = args.firstOrNull() ?: "build") {
+            "build" -> selected(args.drop(1)).forEach { module ->
+                compile(module)
+                println("built ${module.name}")
+            }
+            "run" -> {
+                val name = args.getOrNull(1) ?: error("run requires a module; use `./nob run app`")
+                val module = modules[name] ?: error("unknown module: $name")
+                compile(module)
+                run(module, args.drop(2))
+            }
+            "launch-info" -> {
+                require(args.size == 2) { "usage: ./nob launch-info <module>" }
+                val module = modules[args[1]] ?: error("unknown module: ${args[1]}")
+                compile(module)
+                writeLaunchInfo(module)
+            }
+            "test-launch-info" -> {
+                require(args.size == 2) { "usage: ./nob test-launch-info <module>" }
+                val module = modules[args[1]] ?: error("unknown module: ${args[1]}")
+                compileTests(module)
+                writeLaunchInfo(module, test = true)
+            }
+            "release", "release_fat" -> selected(args.drop(1)).forEach { module ->
+                compile(module)
+                release(module, fat = command == "release_fat")
+            }
+            "test" -> {
+                val name = args.getOrNull(1)?.takeUnless { it.startsWith("-") }
+                val selected = if (name == null) modules.values.filter { sourceFiles(it.testSources).isNotEmpty() } else listOf(modules[name] ?: error("unknown module: $name"))
+                require(selected.isNotEmpty()) { "no test sources found" }
+                selected.forEach { module ->
+                    println("testing ${module.name}")
+                    test(module, args.drop(if (name == null) 1 else 2))
+                }
+            }
+            "clean" -> delete(root.resolve(".nob/out"))
+            "classpath" -> {
+                val module = selected(args.drop(1)).singleOrNull() ?: error("classpath requires module name")
+                compileMain(module, ArrayDeque())
+                val test = args.contains("--test")
+                if (test) compileTestDependencies(module)
+                println(classpath(module, test, runtime = args.contains("--runtime")).replace(File.pathSeparator, "\n"))
+            }
+            "help", "--help", "-h" -> usage()
+            else -> error("unknown command '$command'; run `./nob help`")
+        }
+    }
+
+    private fun selected(names: List<String>): List<Module> =
+        if (names.isEmpty()) modules.values.toList() else names.filter { !it.startsWith("-") }.map { modules[it] ?: error("unknown module: $it") }
+
+    private fun compile(module: Module) {
+        compileMain(module, ArrayDeque())
+    }
+
+    private fun compileMain(module: Module, visiting: ArrayDeque<String>) {
+        compileMainSources(module, visiting)
+        syncResources(module, "main", module.mainResources)
+    }
+
+    private fun compileMainSources(module: Module, visiting: ArrayDeque<String>) {
+        if (module.name in visiting) error("module dependency cycle: ${(visiting + module.name).joinToString(" -> ")}")
+        visiting.addLast(module.name)
+        moduleDependencies(module.dependencies + module.compileOnlyDependencies).forEach { compileMain(it, visiting) }
+        visiting.removeLast()
+        val sources = sourceFiles(module.mainSources)
+        val output = output(module, "main")
+        val dependencies = classpathEntries(module, test = false)
+        val command = mutableListOf(*sources.map(Path::toString).toTypedArray(), "-d", output.toString(), "-module-name", module.name)
+        val cp = dependencies.joinToString(File.pathSeparator)
+        if (cp.isNotEmpty()) command += listOf("-classpath", cp)
+        if (compileInputs(module, sources, dependencies, output, command)) println("compiled ${module.name}")
+    }
+
+    private fun syncResources(module: Module, sourceSet: String, roots: List<Path>) {
+        val directory = output(module, sourceSet)
+        val manifest = root.resolve(".nob/resources/${module.name}-$sourceSet.manifest")
+        val previous = if (manifest.exists()) Files.readAllLines(manifest).toSet() else emptySet()
+        val resources = linkedMapOf<String, Path>()
+        roots.forEach { resourceRoot ->
+            require(resourceRoot.isDirectory()) { "${module.name}: resource directory not found: $resourceRoot" }
+            Files.walk(resourceRoot).use { files ->
+                files.filter(Files::isRegularFile).sorted().forEach { file ->
+                    val name = resourceRoot.relativize(file).toString().replace('\\', '/')
+                    require(!name.endsWith(".class") && !name.endsWith(".kotlin_module")) { "${module.name}: resource conflicts with compiler output: $name" }
+                    require(resources.putIfAbsent(name, file) == null) { "${module.name}: duplicate resource: $name" }
+                }
+            }
+        }
+        resources.forEach { (name, source) ->
+            val destination = directory.resolve(name)
+            require(name in previous || !destination.exists()) { "${module.name}: resource conflicts with existing output: $name" }
+            destination.parent.createDirectories()
+            if (!destination.exists() || Files.mismatch(source, destination) != -1L) {
+                Files.copy(source, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+        (previous - resources.keys).forEach { name -> Files.deleteIfExists(directory.resolve(name)) }
+        if (resources.isNotEmpty() || manifest.exists()) {
+            manifest.parent.createDirectories()
+            Files.write(manifest, resources.keys.sorted())
+        }
+    }
+
+    private fun run(module: Module, args: List<String>) {
+        val launch = resolveLaunch(module)
+        execute(listOf(launch.java.toString(), "-cp", launch.classpath.joinToString(File.pathSeparator), launch.mainClass, *args.toTypedArray()))
+    }
+
+    private fun resolveLaunch(module: Module) = ResolvedLaunch(
+        jdk(module).resolve("bin/java"),
+        module.mainClass ?: findMain(module, sourceFiles(module.mainSources)),
+        classpathPaths(module, test = false, runtime = true),
+        closure(module).flatMap { it.mainSources }.distinct(),
+    )
+
+    private fun resolveTestLaunch(module: Module): ResolvedLaunch {
+        val console = Resolver(repositoriesFor(module)).resolve(listOf(junitConsole)).single()
+        val sourceModules = (closure(module) + moduleDependencies(module.testDependencies).flatMap(::closure)).distinct()
+        return ResolvedLaunch(jdk(module).resolve("bin/java"), "org.junit.platform.console.ConsoleLauncher",
+            (listOf(console) + classpathPaths(module, test = true, runtime = true)).distinct(),
+            (sourceModules.flatMap { it.mainSources } + module.testSources).distinct(),
+            listOf("execute", "--disable-banner", "--fail-if-no-tests"))
+    }
+
+    private fun writeLaunchInfo(module: Module, test: Boolean = false) {
+        val launch = if (test) resolveTestLaunch(module) else resolveLaunch(module)
+        fun paths(values: List<Path>) = values.joinToString(",", "[", "]") { jsonQuoted(it.toAbsolutePath().normalize().toString()) }
+        val fields = listOf(
+            "\"version\":1",
+            "\"kind\":${jsonQuoted(if (test) "test" else "application")}",
+            "\"module\":${jsonQuoted(module.name)}",
+            "\"workingDirectory\":${jsonQuoted(root.toString())}",
+            "\"java\":${jsonQuoted(launch.java.toString())}",
+            "\"mainClass\":${jsonQuoted(launch.mainClass)}",
+            "\"classPath\":${paths(launch.classpath)}",
+            "\"classDirectories\":${paths(launch.classpath.filter(Path::isDirectory))}",
+            "\"sourceRoots\":${paths(launch.sourceRoots)}",
+            "\"arguments\":${launch.arguments.joinToString(",", "[", "]", transform = ::jsonQuoted)}",
+        )
+        val destination = root.resolve(if (test) ".nob/launch/test/${module.name}.json" else ".nob/launch/${module.name}.json")
+        destination.parent.createDirectories()
+        val temporary = Files.createTempFile(destination.parent, "launch-", ".tmp")
+        try {
+            Files.writeString(temporary, fields.joinToString(",\n", "{\n", "\n}\n"))
+            try {
+                Files.move(temporary, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(temporary, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
+        println(destination)
+    }
+
+    private fun release(module: Module, fat: Boolean) {
+        val sources = sourceFiles(module.mainSources)
+        val main = module.mainClass ?: if (sources.any { Regex("(?m)^\\s*fun\\s+main\\s*\\(").containsMatchIn(Files.readString(it)) }) findMain(module, sources) else null
+        val directory = output(module, "main").parent.also(Path::createDirectories)
+        output(module, "main").createDirectories()
+        val dependencies = (classpathEntries(module, test = false, runtime = true) + listOf(kotlinStdlib())).distinct()
+        val manifest = Manifest().apply {
+            mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
+            if (main != null) mainAttributes[Attributes.Name.MAIN_CLASS] = main
+        }
+        if (!fat) {
+            val libs = directory.resolve("runtime-libs")
+            delete(libs)
+            libs.createDirectories()
+            val names = mutableSetOf<String>()
+            val packaged = dependencies.map { dependency ->
+                val name = if (dependency.isDirectory()) "${dependency.parent.name}.jar" else dependency.name
+                require(names.add(name)) { "${module.name}: duplicate runtime dependency filename: $name" }
+                val destination = libs.resolve(name)
+                if (dependency.isDirectory()) writeJar(destination, Manifest().apply { mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0" }, listOf(dependency))
+                else Files.copy(dependency, destination)
+                "runtime-libs/$name"
+            }
+            manifest.mainAttributes[Attributes.Name.CLASS_PATH] = packaged.joinToString(" ") { URI(null, null, it, null).toASCIIString() }
+        }
+        val jar = directory.resolve("${module.name}${if (fat) "-fat" else ""}.jar")
+        writeJar(jar, manifest, listOf(output(module, "main")) + if (fat) dependencies else emptyList())
+        println("released $jar")
+    }
+
+    private fun writeJar(destination: Path, manifest: Manifest, inputs: List<Path>) {
+        inputs.filter { it.exists() && !it.isDirectory() }.forEach { input ->
+            ZipFile(input.toFile()).use { zip ->
+                if (zip.getEntry("META-INF/MANIFEST.MF")?.let { entry -> zip.getInputStream(entry).use { Manifest(it).mainAttributes.getValue("Multi-Release") } } == "true") {
+                    manifest.mainAttributes.putValue("Multi-Release", "true")
+                }
+            }
+        }
+        val temporary = Files.createTempFile(destination.parent, ".release-", ".jar")
+        try {
+            JarOutputStream(Files.newOutputStream(temporary), manifest).use { jar ->
+                val added = mutableSetOf("META-INF/MANIFEST.MF")
+                val services = linkedMapOf<String, MutableSet<String>>()
+                fun add(name: String, bytes: () -> ByteArray) {
+                    val upper = name.uppercase()
+                    if (upper == "META-INF/MANIFEST.MF" || upper == "META-INF/INDEX.LIST" ||
+                        (upper.startsWith("META-INF/") && (upper.endsWith(".SF") || upper.endsWith(".RSA") || upper.endsWith(".DSA") || upper.endsWith(".EC") || upper.substringAfterLast('/').startsWith("SIG-")))) return
+                    if (name.startsWith("META-INF/services/")) {
+                        services.getOrPut(name) { linkedSetOf() }.addAll(String(bytes(), StandardCharsets.UTF_8).lineSequence().map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }.toList())
+                        return
+                    }
+                    if (!added.add(name)) return
+                    jar.putNextEntry(JarEntry(name).apply { time = 0 })
+                    jar.write(bytes())
+                    jar.closeEntry()
+                }
+                inputs.forEach { input ->
+                    if (input.isDirectory()) Files.walk(input).use { files ->
+                        files.filter(Files::isRegularFile).sorted().forEach { file ->
+                            add(input.relativize(file).toString().replace('\\', '/')) { Files.readAllBytes(file) }
+                        }
+                    } else if (input.exists()) ZipFile(input.toFile()).use { zip ->
+                        zip.entries().asSequence().filterNot { it.isDirectory }.sortedBy { it.name }.forEach { entry ->
+                            add(entry.name) { zip.getInputStream(entry).use { it.readBytes() } }
+                        }
+                    } else error("missing release input: $input")
+                }
+                services.forEach { (name, providers) ->
+                    jar.putNextEntry(JarEntry(name).apply { time = 0 })
+                    jar.write((providers.joinToString("\n") + "\n").toByteArray(StandardCharsets.UTF_8))
+                    jar.closeEntry()
+                }
+            }
+            Files.move(temporary, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
+    }
+
+    private fun compileTests(module: Module) {
+        compileMain(module, ArrayDeque())
+        compileTestDependencies(module)
+        val sources = sourceFiles(module.testSources)
+        if (sources.isEmpty()) error("${module.name}: no test sources found; set testSources in ${module.config}")
+        val output = output(module, "test")
+        println("dependencies: ${if (classpathManifest(module, test = true).exists()) "cached" else "resolving"} ${module.name} test")
+        val dependencies = classpathEntries(module, test = true)
+        if (compileInputs(module, sources, dependencies, output, listOf(*sources.map(Path::toString).toTypedArray(), "-d", output.toString(), "-module-name", "${module.name}-test", "-classpath", dependencies.joinToString(File.pathSeparator)))) {
+            println("compiled ${module.name} tests")
+        }
+        syncResources(module, "test", module.testResources)
+    }
+
+    private fun test(module: Module, junitArgs: List<String>) {
+        compileTests(module)
+        val report = root.resolve(".out").resolve(module.name).resolve("test").resolve(testRunName(junitArgs))
+        val previousTotal = report.resolve("junit").takeIf(Path::exists)?.let(::testResults)?.total ?: 0
+        delete(report); report.createDirectories()
+        val junitReport = report.resolve("junit").also(Path::createDirectories)
+        val console = Resolver(repositoriesFor(module)).resolve(listOf(junitConsole)).single()
+        val selectors = if (junitArgs.isEmpty()) listOf("--scan-class-path") else junitArgs
+        println("starting ${module.name} tests...")
+        val runner = testRunner(console, jdk(module))
+        val progress = TestProgress(previousTotal)
+        val testRun = runTests(listOf(jdk(module).resolve("bin/java").toString(), "-cp", "$runner${File.pathSeparator}$console${File.pathSeparator}${classpath(module, test = true, runtime = true)}", "NobTestRunner", junitReport.toString(), output(module, "test").toString(), *selectors.toTypedArray()), module.config.parent, report.resolve("console.log"), report.resolve("tests"), junitReport, progress)
+        val index = writeTestIndex(report, junitReport, testRun)
+        progress.finish(testRun.result)
+        println(junitReport)
+        println(index.toUri())
+        check(testRun.result.failed == 0) { "${module.name} tests failed" }
+    }
+
+    private fun classpath(module: Module, test: Boolean, runtime: Boolean): String =
+        classpathPaths(module, test, runtime).joinToString(File.pathSeparator, transform = Path::toString)
+
+    private fun classpathPaths(module: Module, test: Boolean, runtime: Boolean): List<Path> {
+        val paths = mutableListOf(output(module, "main"))
+        if (test) paths.add(output(module, "test"))
+        paths.addAll(classpathEntries(module, test, runtime))
+        if (runtime) paths.add(kotlinStdlib())
+        return paths.distinct()
+    }
+
+    private fun testRunName(junitArgs: List<String>): String =
+        if (junitArgs.isEmpty()) "all" else junitArgs.joinToString("-").replace(Regex("[^A-Za-z0-9._-]+"), "_").take(120)
+
+    private fun classpathEntries(module: Module, test: Boolean, runtime: Boolean = false): List<Path> = classpathCache.getOrPut(Triple(module.name, test, runtime)) {
+        val dependencies = module.dependencies + (if (!runtime) module.compileOnlyDependencies else emptyList()) + if (test) module.testDependencies else emptyList()
+        val localModules = moduleDependencies(dependencies).flatMap(::closure).distinct()
+        val declared = dependencies.map { module to it } + localModules.flatMap { local -> local.dependencies.map { local to it } }
+        val files = declared.filter { it.second.startsWith("file:") }.map { (owner, value) ->
+            val path = owner.config.parent.resolve(value.removePrefix("file:")).toAbsolutePath().normalize()
+            require(path.isDirectory() || (Files.isRegularFile(path) && path.name.endsWith(".jar"))) { "${owner.name}: local dependency must be an existing JAR or class directory: $path" }
+            path
+        }
+        val manifest = classpathManifest(module, test, runtime)
+        val fingerprint = classpathFingerprint(module, test, runtime)
+        if (manifest.exists()) {
+            val lines = Files.readAllLines(manifest)
+            if (lines.firstOrNull() == fingerprint) {
+                val paths = lines.drop(1).map(Path::of).filter(Path::exists)
+                if (paths.size == lines.size - 1) return@getOrPut paths
+            }
+        }
+        val local = localModules.map { output(it, "main") }
+        val external = Resolver(repositoriesFor(module)).resolve(
+            declared.map { it.second }.filterNot { it.startsWith("module:") || it.startsWith("file:") }
+                .plus(if (test) listOf(junitConsole.id) else emptyList())
+                .map(Coordinate::parse),
+        )
+        ((if (test) listOf(output(module, "main")) else emptyList()) + (local + files + external).distinct()).also { paths ->
+            manifest.parent.createDirectories()
+            val temporary = manifest.resolveSibling(".${manifest.name}.tmp")
+            Files.write(temporary, listOf(fingerprint) + paths.map(Path::toString))
+            runCatching { Files.move(temporary, manifest, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE) }
+                .getOrElse { Files.move(temporary, manifest, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+        }
+    }
+
+    private fun classpathManifest(module: Module, test: Boolean, runtime: Boolean = false) = root.resolve(".nob/classpath/${module.name}-${if (test) "test" else "main"}-${if (runtime) "runtime" else "compile"}.cache")
+
+    private fun classpathFingerprint(module: Module, test: Boolean, runtime: Boolean): String {
+        val dependencies = module.dependencies + (if (!runtime) module.compileOnlyDependencies else emptyList()) + if (test) module.testDependencies else emptyList()
+        val localModules = (listOf(module) + moduleDependencies(dependencies).flatMap(::closure)).distinct().sortedBy(Module::name)
+        val input = buildString {
+            append("classpath-cache:").append(classpathCacheVersion).append('\n')
+            localModules.forEach { dependency ->
+                append(dependency.config).append('\n').append(Files.readString(dependency.config)).append('\n')
+                append(repositoriesFor(dependency).joinToString("\u0000")).append('\n')
+            }
+        }
+        return MessageDigest.getInstance("SHA-256").digest(input.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun compileTestDependencies(module: Module) {
+        moduleDependencies(module.testDependencies).flatMap(::closure).distinct().forEach { compileMain(it, ArrayDeque()) }
+    }
+
+    private fun closure(module: Module, visited: MutableSet<String> = linkedSetOf()): List<Module> =
+        if (!visited.add(module.name)) emptyList() else moduleDependencies(module.dependencies).flatMap { closure(it, visited) } + module
+
+    private fun moduleDependencies(dependencies: List<String>): List<Module> = dependencies.filter { it.startsWith("module:") }.map { dependency ->
+        val name = dependency.removePrefix("module:")
+        modules[name] ?: error("unknown module '$name'")
+    }
+    private fun repositoriesFor(module: Module) = (defaultRepositories + module.repositories).distinct()
+    private fun output(module: Module, sourceSet: String) = root.resolve(".nob/out").resolve(module.name).resolve(sourceSet)
+    private fun sourceFiles(roots: List<Path>): List<Path> = roots.flatMap { path ->
+        if (!path.exists()) emptyList() else if (path.isDirectory()) Files.walk(path).use { stream -> stream.filter { it.toString().endsWith(".kt") }.toList() } else listOf(path)
+    }
+
+    private fun findMain(module: Module, sources: List<Path>): String {
+        val candidates = sources.filter { Regex("(?m)^\\s*fun\\s+main\\s*\\(").containsMatchIn(Files.readString(it)) }.map { source ->
+            val packageName = Regex("(?m)^\\s*package\\s+([A-Za-z_][\\w.]*)").find(Files.readString(source))?.groupValues?.get(1)
+            listOfNotNull(packageName, "${source.fileName.toString().removeSuffix(".kt")}Kt").joinToString(".")
+        }
+        return when (candidates.size) {
+            1 -> candidates.single()
+            0 -> error("${module.name}: no top-level main function found; set main=package.FileKt in ${module.config}")
+            else -> error("${module.name}: multiple main functions found: ${candidates.joinToString()}; set main=package.FileKt in ${module.config}")
+        }
+    }
+
+    private fun compileInputs(module: Module, sources: List<Path>, dependencies: List<Path>, output: Path, args: List<String>): Boolean {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun text(value: String) { digest.update(value.toByteArray(StandardCharsets.UTF_8)); digest.update(0.toByte()) }
+        fun input(path: Path) {
+            val absolute = path.toAbsolutePath().normalize()
+            text(absolute.toString())
+            require(absolute.exists()) { "missing compiler input: $absolute" }
+            if (absolute.isDirectory()) Files.walk(absolute).use { files ->
+                files.filter(Files::isRegularFile).sorted().forEach { file ->
+                    text(absolute.relativize(file).toString())
+                    Files.newInputStream(file).use { stream -> val buffer = ByteArray(65536); while (true) { val count = stream.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) } }
+                }
+            } else Files.newInputStream(absolute).use { stream -> val buffer = ByteArray(65536); while (true) { val count = stream.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) } }
+            text("end-input")
+        }
+        val effective = compilerArguments(module, args)
+        text("compile-inputs:1")
+        effective.forEach(::text)
+        input(module.config)
+        sources.sorted().forEach(::input)
+        dependencies.distinct().sorted().forEach(::input)
+        input(kotlinLib())
+        text(jdk(module).toString())
+        input(jdk(module).resolve("release"))
+        val argumentFiles = mutableSetOf<Path>()
+        fun arguments(values: List<String>) {
+            values.forEachIndexed { index, value ->
+                if (value.startsWith("@")) {
+                    val file = root.resolve(value.drop(1)).normalize()
+                    require(argumentFiles.add(file)) { "repeated or cyclic compiler argument file: $file" }
+                    input(file)
+                    arguments(argumentTokens(file))
+                    argumentFiles.remove(file)
+                } else if (value in listOf("-cp", "-classpath", "-java-source-roots")) {
+                    require(index + 1 < values.size) { "missing compiler option value: $value" }
+                    values[index + 1].split(File.pathSeparator).filter(String::isNotBlank).forEach { input(root.resolve(it)) }
+                } else if (value.startsWith("-Xplugin=")) {
+                    value.substringAfter('=').split(',').forEach { input(root.resolve(it)) }
+                }
+            }
+        }
+        arguments(effective)
+        val fingerprint = digest.digest().joinToString("") { "%02x".format(it) }
+        val stamp = root.resolve(".nob/inputs/${module.name}-${output.name}.sha256")
+        if (output.isDirectory() && stamp.exists() && Files.readString(stamp) == fingerprint) return false
+        Files.deleteIfExists(stamp)
+        delete(output)
+        output.createDirectories()
+        if (sources.isNotEmpty()) compileWithDaemon(module, args)
+        stamp.parent.createDirectories()
+        Files.writeString(stamp, fingerprint)
+        return sources.isNotEmpty()
+    }
+
+    private fun compilerArguments(module: Module, args: List<String>): List<String> = args +
+        listOf("-jdk-home", jdk(module).toString(), "-jvm-target", module.jvmTarget) +
+        module.compilerPlugins.map { "-Xplugin=${compilerPlugin(it)}" } + module.compilerArgs
+
+    private fun argumentTokens(file: Path): List<String> {
+        val tokens = mutableListOf<String>()
+        val token = StringBuilder()
+        var quote: Char? = null
+        var escaped = false
+        var started = false
+        Files.readString(file).forEach { char ->
+            when {
+                escaped -> { token.append(char); escaped = false }
+                char == '\\' -> { escaped = true; started = true }
+                quote != null -> if (char == quote) quote = null else token.append(char)
+                char == '\'' || char == '"' -> { quote = char; started = true }
+                char.isWhitespace() -> if (started) { tokens += token.toString(); token.setLength(0); started = false }
+                else -> { token.append(char); started = true }
+            }
+        }
+        require(quote == null && !escaped) { "unterminated quote or escape in compiler argument file: $file" }
+        if (started) tokens += token.toString()
+        return tokens
+    }
+
+    private fun expandArguments(values: List<String>, active: MutableSet<Path> = mutableSetOf()): List<String> {
+        val expanded = values.flatMap { value ->
+            if (!value.startsWith("@")) listOf(value) else {
+                val file = root.resolve(value.drop(1)).normalize()
+                require(active.add(file)) { "cyclic compiler argument file: $file" }
+                expandArguments(argumentTokens(file), active).also { active.remove(file) }
+            }
+        }
+        return expanded.mapIndexed { index, value ->
+            if (index > 0 && expanded[index - 1] in listOf("-cp", "-classpath", "-java-source-roots")) {
+                value.split(File.pathSeparator).joinToString(File.pathSeparator) { root.resolve(it).normalize().toString() }
+            } else if (value.startsWith("-Xplugin=")) {
+                "-Xplugin=" + value.substringAfter('=').split(',').joinToString(",") { root.resolve(it).normalize().toString() }
+            } else value
+        }
+    }
+
+    private fun compileWithDaemon(module: Module, args: List<String>) {
+        val jdk = jdk(module)
+        val lib = kotlinLib()
+        val alive = root.resolve(".nob/daemon-client.alive").toFile().apply { parentFile.mkdirs(); createNewFile() }
+        val reports = arrayListOf<DaemonReportMessage>()
+        val compilerArgs = expandArguments(compilerArguments(module, args))
+        try {
+            val jars = Files.list(lib).use { files -> files.filter { it.toString().endsWith(".jar") }.map(Path::toFile).toList() }
+            val daemon = try {
+                KotlinCompilerClient.connectToCompileService(
+                    compilerId = CompilerId.makeCompilerId(jars),
+                    clientAliveFlagFile = alive,
+                    daemonJVMOptions = DaemonJVMOptions(),
+                    daemonOptions = DaemonOptions(),
+                    reportingTargets = DaemonReportingTargets(messages = reports),
+                    autostart = true,
+                ) ?: throw DaemonUnavailable(reports.joinToString("\n") { "daemon ${it.category}: ${it.message}" })
+            } catch (error: DaemonUnavailable) {
+                throw error
+            } catch (error: Exception) {
+                throw DaemonUnavailable(error.message ?: error.javaClass.name)
+            }
+            val session = daemon.leaseCompileSession(alive.absolutePath).get()
+            try {
+                val code = KotlinCompilerClient.compile(
+                    compilerService = daemon,
+                    sessionId = session,
+                    targetPlatform = CompileService.TargetPlatform.JVM,
+                    args = compilerArgs.toTypedArray(),
+                    messageCollector = PrintingMessageCollector(System.err, MessageRenderer.PLAIN_FULL_PATHS, true),
+                    compilerMode = CompilerMode.NON_INCREMENTAL_COMPILER,
+                    reportSeverity = ReportSeverity.INFO,
+                )
+                check(code == 0) { "Kotlin compilation failed ($code)" }
+            } finally {
+                daemon.releaseCompileSession(session)
+            }
+        } catch (error: DaemonUnavailable) {
+            System.err.println("nob: compiler daemon unavailable (${error.message}); falling back to kotlinc")
+            execute(listOf(kotlinc(), *compilerArgs.toTypedArray()))
+        } finally {
+            alive.delete()
+        }
+    }
+
+    /** Some integration suites leave non-daemon server threads running after JUnit reports completion. */
+    private data class TestResult(val total: Int, val failed: Int)
+
+    private fun testRunner(console: Path, jdk: Path): Path {
+        val directory = root.resolve(".nob/test-runner").also(Path::createDirectories)
+        val source = directory.resolve("NobTestRunner.java")
+        val compiled = directory.resolve("NobTestRunner.class")
+        val code = """
+            import java.io.*;
+            import java.nio.file.*;
+            import java.util.*;
+            import org.junit.platform.engine.*;
+            import org.junit.platform.engine.discovery.*;
+            import org.junit.platform.engine.support.descriptor.MethodSource;
+            import org.junit.platform.launcher.*;
+            import org.junit.platform.launcher.core.*;
+            import org.junit.platform.reporting.legacy.xml.*;
+            public class NobTestRunner {
+              public static void main(String[] args) {
+                Path reports = Path.of(args[0]); Path root = Path.of(args[1]);
+                LauncherDiscoveryRequestBuilder request = LauncherDiscoveryRequestBuilder.request();
+                for (int i = 2; i < args.length; i++) {
+                  if (args[i].equals("--scan-class-path")) request.selectors(DiscoverySelectors.selectClasspathRoots(Set.of(root)));
+                  else if (args[i].equals("--select-class") && ++i < args.length) request.selectors(DiscoverySelectors.selectClass(args[i]));
+                  else if (args[i].equals("--select-method") && ++i < args.length) request.selectors(DiscoverySelectors.selectMethod(args[i]));
+                }
+                Launcher launcher = LauncherFactory.create();
+                launcher.registerTestExecutionListeners(new LegacyXmlReportGeneratingListener(reports, new PrintWriter(System.err)), new TestExecutionListener() {
+                  long total = 0;
+                  String encode(String value) { return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+                  String source(TestIdentifier test) { return test.getSource().filter(MethodSource.class::isInstance).map(MethodSource.class::cast).map(source -> source.getClassName() + "\\t" + source.getMethodName()).orElse("\\t"); }
+                  public void testPlanExecutionStarted(TestPlan plan) { total = plan.countTestIdentifiers(TestIdentifier::isTest); System.out.println("NOB total " + total); }
+                  public void dynamicTestRegistered(TestIdentifier test) { if (test.isTest()) { total++; System.out.println("NOB total " + total); } }
+                  public void executionStarted(TestIdentifier test) { if (test.isTest()) System.out.println("NOB start " + encode(test.getUniqueId()) + " " + encode(source(test)) + " " + encode(test.getDisplayName())); }
+                  public void executionFinished(TestIdentifier test, TestExecutionResult result) {
+                    if (!test.isTest()) return;
+                    System.out.println("NOB " + (result.getStatus() == TestExecutionResult.Status.SUCCESSFUL ? "pass" : "fail"));
+                    System.out.println("NOB end " + encode(test.getUniqueId()));
+                  }
+                  public void testPlanExecutionFinished(TestPlan plan) { System.out.println("NOB complete"); }
+                });
+                launcher.execute(request.build());
+              }
+            }
+        """.trimIndent()
+        if (!source.exists() || Files.readString(source) != code || !compiled.exists() || Files.getLastModifiedTime(console).toMillis() > Files.getLastModifiedTime(compiled).toMillis()) {
+            Files.writeString(source, code)
+            execute(listOf(jdk.resolve("bin/javac").toString(), "-cp", console.toString(), "-d", directory.toString(), source.toString()))
+        }
+        return directory
+    }
+
+    private data class TestLog(val id: String, val className: String, val methodName: String, val displayName: String)
+    private data class TestRun(val result: TestResult, val logs: List<TestLog>)
+
+    private fun runTests(command: List<String>, directory: Path, log: Path, tests: Path, junitReport: Path, progress: TestProgress): TestRun {
+        val process = ProcessBuilder(command).directory(directory.toFile()).redirectErrorStream(true).start()
+        val completed = AtomicBoolean(false)
+        val testLogs = mutableListOf<TestLog>()
+        val output = Thread {
+            tests.createDirectories()
+            var activeLog: PrintWriter? = null
+            var activeId: String? = null
+            Files.newBufferedWriter(log).use { writer -> process.inputStream.bufferedReader().useLines { lines -> lines.forEach { line ->
+                writer.appendLine(line)
+                when {
+                    line.startsWith("NOB start ") -> {
+                        val parts = line.split(" ", limit = 5)
+                        if (parts.size == 5) {
+                            activeLog?.close()
+                            activeId = parts[2]
+                            val (className, methodName) = decode(parts[3]).split("\\t", limit = 2).let { (it.getOrElse(0) { "" }) to (it.getOrElse(1) { "" }) }
+                            testLogs += TestLog(activeId!!, className, methodName, decode(parts[4]))
+                            activeLog = PrintWriter(Files.newBufferedWriter(tests.resolve("$activeId.log")), true)
+                        }
+                    }
+                    line.startsWith("NOB end ") && line.removePrefix("NOB end ") == activeId -> {
+                        activeLog?.close()
+                        activeLog = null
+                        activeId = null
+                    }
+                    line.startsWith("NOB total ") -> progress.total(line.removePrefix("NOB total ").toInt())
+                    line == "NOB pass" -> progress.pass()
+                    line == "NOB fail" -> progress.fail()
+                    line == "NOB complete" -> completed.set(true)
+                }
+                if (!line.startsWith("NOB ")) activeLog?.println(line)
+            } } }
+            activeLog?.close()
+        }.apply { isDaemon = true; start() }
+        var completedAt = 0L
+        while (!process.waitFor(100, TimeUnit.MILLISECONDS)) {
+            if (completed.get()) {
+                if (completedAt == 0L) completedAt = System.nanoTime()
+                if (System.nanoTime() - completedAt > TimeUnit.SECONDS.toNanos(2)) {
+                    process.destroyForcibly()
+                }
+            }
+        }
+        output.join()
+        val results = testResults(junitReport)
+        check(process.exitValue() == 0 || completed.get()) { "test process failed (${process.exitValue()}); see $log" }
+        return TestRun(results, testLogs.filter { test ->
+            val file = tests.resolve("${test.id}.log")
+            if (Files.size(file) > 0) true else {
+                Files.delete(file)
+                false
+            }
+        })
+    }
+
+    private class TestProgress(initialTotal: Int) {
+        private val terminal = PrintWriter(System.out, true)
+        private var total = initialTotal
+        private var started = 0
+        private var passed = 0
+        private var failed = 0
+        private var visible = false
+        private var lastRendered = 0L
+        private val mode = System.getenv("NOB_PROGRESS") ?: "ansi"
+
+        fun total(value: Int) {
+            val updated = maxOf(total, value)
+            if (updated == total) return
+            total = updated
+            if (live) render()
+        }
+        fun pass() { passed++; if (live) render() }
+        fun fail() { failed++; if (live) render() }
+        fun finish(result: TestResult) {
+            total = result.total
+            passed = result.total - result.failed
+            failed = result.failed
+            render(force = true)
+        }
+
+        private val live = mode != "0" && System.getenv("TERM") !in setOf(null, "", "dumb")
+
+        init { if (live && total > 0) render(force = true) }
+
+        private fun render(force: Boolean = false) {
+            val now = System.nanoTime()
+            if (!force && mode == "ansi" && now - lastRendered < TimeUnit.MILLISECONDS.toNanos(100)) return
+            lastRendered = now
+            val completed = (passed + failed).coerceAtMost(total)
+            val shownPassed = passed.coerceAtMost(completed)
+            val shownFailed = (completed - shownPassed).coerceAtLeast(0)
+            if (mode == "ansi") {
+                if (visible) terminal.print("\u001B[2A")
+                terminal.print("\r\u001B[2K${color("$shownPassed/$total ✔", "32")}\n\r\u001B[2K${color("$shownFailed/$total ✘", "31")}\n")
+            } else {
+                terminal.println(color("$shownPassed/$total ✔", "32"))
+                terminal.println(color("$shownFailed/$total ✘", "31"))
+            }
+            terminal.flush()
+            visible = true
+        }
+    }
+
+    private fun testResults(junitReport: Path): TestResult {
+        return Files.list(junitReport).use { files -> files.filter { it.fileName.toString().endsWith(".xml") }.map { xml ->
+            val suite = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xml.toFile()).documentElement
+            TestResult(suite.getAttribute("tests").toIntOrNull() ?: 0, (suite.getAttribute("failures").toIntOrNull() ?: 0) + (suite.getAttribute("errors").toIntOrNull() ?: 0))
+        }.reduce(TestResult(0, 0)) { left, right -> TestResult(left.total + right.total, left.failed + right.failed) }
+        }
+    }
+
+    private fun writeTestIndex(report: Path, junitReport: Path, testRun: TestRun): Path {
+        val failures = Files.list(junitReport).use { files -> files.filter { it.fileName.toString().endsWith(".xml") }.flatMap { xml ->
+            val document = runCatching { DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xml.toFile()) }.getOrNull() ?: return@flatMap java.util.stream.Stream.empty<String>()
+            val cases = document.getElementsByTagName("testcase")
+            (0 until cases.length).mapNotNull { index ->
+                val test = cases.item(index) as org.w3c.dom.Element
+                val failure = (0 until test.childNodes.length).map { test.childNodes.item(it) }.firstOrNull { it.nodeName in setOf("failure", "error") } as? org.w3c.dom.Element ?: return@mapNotNull null
+                val name = test.getAttribute("name")
+                val log = testRun.logs.firstOrNull { it.className == test.getAttribute("classname") && (it.displayName == name || it.methodName == name.substringBefore("[").removeSuffix("()")) }
+                "<details><summary>${escape(test.getAttribute("classname"))}.${escape(name)}</summary>${log?.let { " <a href=\"tests/${it.id}.log\">test log</a>" }.orEmpty()}<pre>${escape(failure.textContent)}</pre></details>"
+            }.stream()
+        }.toList() }
+        val testLogs = testRun.logs.joinToString("") { log -> "<li><a href=\"tests/${log.id}.log\">${escape(log.className)}.${escape(log.displayName)}</a></li>" }
+        val xmlLinks = Files.list(junitReport).use { files -> files.filter { it.fileName.toString().endsWith(".xml") }.sorted().map { file -> "<li><a href=\"junit/${url(file.fileName.toString())}\">${escape(file.fileName.toString())}</a></li>" }.toList().joinToString("") }
+        val result = testRun.result
+        val html = """<!doctype html><meta charset="utf-8"><title>Test report</title><style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem}pre{white-space:pre-wrap;background:#f4f4f4;padding:1rem} .pass{color:#187a3a}.fail{color:#b42318}</style><h1>Test report</h1><p><b>${result.total - result.failed}/${result.total} <span class="pass">&#10004;</span></b><br><b>${result.failed}/${result.total} <span class="fail">&#10008;</span></b></p><p><a href="console.log">full console log</a></p><h2>Failures</h2>${failures.joinToString("").ifEmpty { "<p>None</p>" }}<h2>Per-test logs</h2><ul>${testLogs.ifEmpty { "<li>None</li>" }}</ul><h2>JUnit XML</h2><ul>$xmlLinks</ul>"""
+        return report.resolve("index.html").also { Files.writeString(it, html) }
+    }
+
+    private fun escape(value: String) = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    private fun decode(value: String) = String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8)
+    private fun url(value: String) = URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20")
+
+    private fun usage() = println("""nob - self-contained Kotlin build
+usage: ./nob [build [module...]] | release [module...] | release_fat [module...] | run <module> [args...] | launch-info <module> | test-launch-info <module> | test [module] [JUnit Console selectors...] | clean | classpath <module> [--runtime]
+modules are discovered recursively from <module>.nob files.""")
+}
+
+private data class ResolvedLaunch(val java: Path, val mainClass: String, val classpath: List<Path>, val sourceRoots: List<Path>, val arguments: List<String> = emptyList())
+
+private fun jsonQuoted(value: String): String = buildString {
+    append('"')
+    value.forEach { char ->
+        when (char) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (char.code < 32) append("\\u%04x".format(char.code)) else append(char)
+        }
+    }
+    append('"')
+}
+
+class Module private constructor(
+    val name: String,
+    val config: Path,
+    val mainSources: List<Path>,
+    val testSources: List<Path>,
+    val mainResources: List<Path>,
+    val testResources: List<Path>,
+    val dependencies: List<String>,
+    val testDependencies: List<String>,
+    val compileOnlyDependencies: List<String>,
+    val repositories: List<String>,
+    val mainClass: String?,
+    val jdkHome: Path?,
+    val jvmTarget: String,
+    val compilerPlugins: List<String>,
+    val compilerArgs: List<String>,
+) {
+    companion object {
+        fun read(config: Path): Module {
+            val values = linkedMapOf<String, MutableList<String>>()
+            Files.readAllLines(config).forEachIndexed { number, raw ->
+                val line = raw.substringBefore('#').trim()
+                if (line.isEmpty()) return@forEachIndexed
+                val separator = line.indexOf('=')
+                require(separator > 0) { "$config:${number + 1}: expected key=value" }
+                values.getOrPut(line.substring(0, separator).trim()) { mutableListOf() } += line.substring(separator + 1).trim()
+            }
+            fun entries(key: String) = values[key].orEmpty().flatMap { it.split(',') }.map(String::trim).filter(String::isNotEmpty)
+            val name = config.fileName.toString().removeSuffix(".nob")
+            val main = entries("sources").map { config.parent.resolve(it).normalize() }.ifEmpty { discoverMainSources(config.parent, name) }
+            val test = entries("testSources").map { config.parent.resolve(it).normalize() }.ifEmpty { discoverTestSources(config.parent) }
+            fun resources(key: String, conventional: String): List<Path> =
+                if (key in values) entries(key).map { config.parent.resolve(it).normalize() }
+                else listOf(config.parent.resolve(conventional)).filter(Path::isDirectory)
+            val mainResources = resources("resources", "src/main/resources")
+            val testResources = resources("testResources", "src/test/resources")
+            val dependencies = entries("dependency") + entries("dependencies")
+            val testDependencies = entries("testdependency") + entries("testdependencies")
+            val compileOnlyDependencies = entries("compileOnly")
+            (dependencies + testDependencies + compileOnlyDependencies).filterNot { it.startsWith("module:") || it.startsWith("file:") }.forEach(Coordinate::parse)
+            val jvmTarget = values["jvmTarget"]?.lastOrNull() ?: "1.8"
+            require(jvmTarget == "1.8" || jvmTarget.toIntOrNull() in 9..26) { "$config: unsupported jvmTarget=$jvmTarget" }
+            return Module(name, config, main, test, mainResources, testResources, dependencies, testDependencies, compileOnlyDependencies, entries("repository"), values["main"]?.lastOrNull(), values["jdkHome"]?.lastOrNull()?.let { config.parent.resolve(it).normalize() }, jvmTarget, entries("compilerPlugin"), entries("compilerArg") + entries("compilerArgs"))
+        }
+
+        private fun discoverMainSources(base: Path, name: String): List<Path> {
+            val candidates = listOf(base.resolve("src/main/kotlin"), base.resolve("main"), base.resolve("src/$name"), base.resolve(name), base.resolve("src"), base)
+            return candidates.firstOrNull { it.exists() && Files.walk(it).use { files -> files.anyMatch { file -> file.toString().endsWith(".kt") } } }?.let(::listOf) ?: emptyList()
+        }
+
+        private fun discoverTestSources(base: Path): List<Path> {
+            val candidates = listOf(base.resolve("src/test/kotlin"), base.resolve("src/test"), base.resolve("test"))
+            return candidates.firstOrNull { it.exists() && Files.walk(it).use { files -> files.anyMatch { file -> file.toString().endsWith(".kt") } } }?.let(::listOf) ?: emptyList()
+        }
+    }
+}
+
+data class Coordinate(val group: String, val artifact: String, val version: String) {
+    val path get() = "${group.replace('.', '/')}/$artifact/$version"
+    val id get() = "$group:$artifact:$version"
+    companion object { fun parse(value: String): Coordinate { val parts = value.split(':'); require(parts.size == 3 && parts.all(String::isNotBlank)) { "dependency must be group:artifact:version: $value" }; return Coordinate(parts[0], parts[1], parts[2]) } }
+}
+
+private data class GradleVariant(val availableAt: Coordinate?, val dependencies: List<Coordinate>)
+private data class PomModel(
+    val coordinate: Coordinate,
+    val properties: Map<String, String>,
+    val managed: Map<String, String>,
+    val dependencies: List<Coordinate>,
+)
+
+private sealed interface Json {
+    val objectValue: Map<String, Json>? get() = null
+    val arrayValue: List<Json>? get() = null
+    class Object(private val values: Map<String, Json>) : Json { override val objectValue get() = values }
+    class Array(private val values: List<Json>) : Json { override val arrayValue get() = values }
+    class StringValue(val value: String) : Json
+    data object Other : Json
+
+    companion object {
+        fun parse(source: String): Json = Parser(source).parse()
+    }
+
+    class Parser(private val source: String) {
+        private var index = 0
+        fun parse(): Json = value().also { whitespace(); require(index == source.length) { "unexpected JSON at $index" } }
+        private fun value(): Json {
+            whitespace()
+            return when (source.getOrNull(index)) {
+                '{' -> obj()
+                '[' -> array()
+                '"' -> StringValue(string())
+                else -> literal()
+            }
+        }
+        private fun obj(): Json.Object {
+            index++; whitespace(); val values = linkedMapOf<String, Json>()
+            while (source.getOrNull(index) != '}') {
+                val key = string(); whitespace(); require(source.getOrNull(index++) == ':') { "expected ':' at $index" }
+                values[key] = value(); whitespace()
+                if (source.getOrNull(index) == ',') { index++; whitespace() } else break
+            }
+            require(source.getOrNull(index++) == '}') { "expected '}' at $index" }; return Object(values)
+        }
+        private fun array(): Json.Array {
+            index++; whitespace(); val values = mutableListOf<Json>()
+            while (source.getOrNull(index) != ']') { values += value(); whitespace(); if (source.getOrNull(index) == ',') { index++; whitespace() } else break }
+            require(source.getOrNull(index++) == ']') { "expected ']' at $index" }; return Array(values)
+        }
+        private fun string(): String {
+            require(source.getOrNull(index++) == '"') { "expected string at $index" }; val out = StringBuilder()
+            while (true) { val char = source.getOrNull(index++) ?: error("unterminated JSON string"); if (char == '"') return out.toString(); if (char != '\\') out.append(char) else when (val escape = source.getOrNull(index++)) { '"', '\\', '/' -> out.append(escape); 'b' -> out.append('\b'); 'f' -> out.append('\u000C'); 'n' -> out.append('\n'); 'r' -> out.append('\r'); 't' -> out.append('\t'); 'u' -> { out.append(source.substring(index, index + 4).toInt(16).toChar()); index += 4 }; else -> error("invalid JSON escape") } }
+        }
+        private fun literal(): Json { while (source.getOrNull(index)?.let { !it.isWhitespace() && it !in ",]}" } == true) index++; return Other }
+        private fun whitespace() { while (source.getOrNull(index)?.isWhitespace() == true) index++ }
+    }
+}
+
+private fun Map<String, Json>.obj(name: String) = get(name)?.objectValue
+private fun Map<String, Json>.array(name: String) = get(name)?.arrayValue
+private fun Map<String, Json>.string(name: String) = (get(name) as? Json.StringValue)?.value
+
+class Resolver(private val repositories: List<String>) {
+    private val resolved = linkedMapOf<String, Coordinate>()
+    private val models = mutableMapOf<Coordinate, PomModel>()
+    private val rangeVersions = mutableMapOf<Coordinate, Coordinate>()
+    fun resolve(requested: List<Coordinate>): List<Path> {
+        requested.forEach(::visit)
+        return resolved.values.map(::jar).filter(Path::exists)
+    }
+    private fun visit(coordinate: Coordinate) {
+        val requested = resolveVersionRange(coordinate)
+        if (requested.group == "org.jetbrains.kotlin" && requested.artifact.startsWith("kotlin-stdlib")) return
+        val variant = jvmVariant(requested)
+        val selected = resolveVersionRange(variant?.availableAt ?: requested)
+        val key = "${selected.group}:${selected.artifact}"
+        val existing = resolved[key]
+        if (existing != null && compareVersions(existing.version, selected.version) >= 0) return
+        resolved[key] = selected
+        val pom = pom(selected)
+        val children = if (selected == requested) variant?.dependencies ?: model(selected)?.dependencies.orEmpty() else model(selected)?.dependencies.orEmpty()
+        children.forEach(::visit)
+        if (pom == null || packaging(pom) != "pom") download(selected, "${selected.artifact}-${selected.version}.jar")
+    }
+    private fun jar(coordinate: Coordinate) = cache.resolve("m2").resolve(coordinate.path).resolve("${coordinate.artifact}-${coordinate.version}.jar")
+    private fun compareVersions(left: String, right: String): Int {
+        val leftParts = left.split(Regex("[.-]")).map { it.toIntOrNull() ?: 0 }
+        val rightParts = right.split(Regex("[.-]")).map { it.toIntOrNull() ?: 0 }
+        return (0 until maxOf(leftParts.size, rightParts.size)).map { (leftParts.getOrElse(it) { 0 }).compareTo(rightParts.getOrElse(it) { 0 }) }.firstOrNull { it != 0 } ?: 0
+    }
+    private fun resolveVersionRange(coordinate: Coordinate): Coordinate {
+        if (coordinate.version.firstOrNull() !in setOf('[', '(')) return coordinate
+        return rangeVersions.getOrPut(coordinate) {
+            val range = coordinate.version.trim()
+            require(range.lastOrNull() in setOf(']', ')')) { "invalid Maven version range: $range" }
+            val bounds = range.substring(1, range.length - 1).split(',', limit = 2)
+            if (bounds.size == 1 && range.first() == '[' && range.last() == ']') return@getOrPut coordinate.copy(version = bounds.single().trim())
+            require(bounds.size == 2) { "invalid Maven version range: $range" }
+            val lower = bounds[0].trim().takeIf(String::isNotEmpty)
+            val upper = bounds[1].trim().takeIf(String::isNotEmpty)
+            val versions = metadataVersions(coordinate.group, coordinate.artifact)
+            val selected = versions.filter { version ->
+                (lower == null || compareVersions(version, lower).let { it > 0 || it == 0 && range.first() == '[' }) &&
+                    (upper == null || compareVersions(version, upper).let { it < 0 || it == 0 && range.last() == ']' })
+            }.maxWithOrNull(::compareVersions)
+            requireNotNull(selected) { "no version of ${coordinate.group}:${coordinate.artifact} satisfies $range" }
+            coordinate.copy(version = selected)
+        }
+    }
+    private fun metadataVersions(group: String, artifact: String): List<String> {
+        val target = cache.resolve("m2").resolve(group.replace('.', '/')).resolve(artifact).resolve("maven-metadata.xml")
+        val body = if (target.exists()) Files.readString(target) else {
+            target.parent.createDirectories()
+            val temporary = target.resolveSibling(".${target.name}.part")
+            val errors = mutableListOf<String>()
+            val downloaded = repositories.firstNotNullOfOrNull { repository ->
+                val url = "${repository.trimEnd('/')}/${group.replace('.', '/')}/$artifact/maven-metadata.xml"
+                try {
+                    val response = http.send(HttpRequest.newBuilder(URI(url)).GET().build(), HttpResponse.BodyHandlers.ofFile(temporary))
+                    if (response.statusCode() in 200..299) Files.readString(Files.move(temporary, target)) else {
+                        errors += "$url (${response.statusCode()})"
+                        null
+                    }
+                } catch (error: Exception) { errors += "$url (${error.message})"; null }
+                finally { Files.deleteIfExists(temporary) }
+            } ?: error("could not download Maven metadata for $group:$artifact\n${errors.joinToString("\n")}")
+            downloaded
+        }
+        val document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(body.byteInputStream())
+        return (0 until document.getElementsByTagName("version").length).map { index -> document.getElementsByTagName("version").item(index).textContent.trim() }
+    }
+    private fun pom(coordinate: Coordinate) = runCatching { download(coordinate, "${coordinate.artifact}-${coordinate.version}.pom") }.getOrNull()
+    private fun download(coordinate: Coordinate, filename: String): Path {
+        val target = cache.resolve("m2").resolve(coordinate.path).resolve(filename)
+        if (target.exists()) return target
+        target.parent.createDirectories()
+        val temporary = target.resolveSibling(".${target.name}.part")
+        val errors = mutableListOf<String>()
+        for (repository in repositories) {
+            val url = "${repository.trimEnd('/')}/${coordinate.path}/$filename"
+            try { val response = http.send(HttpRequest.newBuilder(URI(url)).GET().build(), HttpResponse.BodyHandlers.ofFile(temporary)); if (response.statusCode() in 200..299) return Files.move(temporary, target); errors += "$url (${response.statusCode()})" } catch (error: Exception) { errors += "$url (${error.message})" }
+            Files.deleteIfExists(temporary)
+        }
+        error("could not download ${coordinate.id}/$filename\n${errors.joinToString("\n")}")
+    }
+    private fun jvmVariant(coordinate: Coordinate): GradleVariant? {
+        val filename = "${coordinate.artifact}-${coordinate.version}.module"
+        val cached = cache.resolve("m2").resolve(coordinate.path).resolve(filename)
+        val body = if (cached.exists()) Files.readString(cached) else {
+            val downloaded = repositories.firstNotNullOfOrNull { repository ->
+                val url = "${repository.trimEnd('/')}/${coordinate.path}/$filename"
+                runCatching {
+                    val response = http.send(HttpRequest.newBuilder(URI(url)).GET().build(), HttpResponse.BodyHandlers.ofString())
+                    response.body().takeIf { response.statusCode() in 200..299 }
+                }.getOrNull()
+            } ?: return null
+            cached.parent.createDirectories()
+            Files.writeString(cached, downloaded)
+            downloaded
+        }
+        val root = Json.parse(body).objectValue ?: return null
+        val variants = root.array("variants").orEmpty().mapNotNull { it.objectValue }
+        val variant = variants.firstOrNull { it.string("name") == "jvmRuntimeElements" }
+            ?: variants.firstOrNull { it.string("name") == "runtimeElements" }
+            ?: variants.firstOrNull { it.obj("attributes")?.string("org.jetbrains.kotlin.platform.type") == "jvm" && it.obj("attributes")?.string("org.gradle.usage") == "java-runtime" }
+            ?: variants.firstOrNull { it.string("name") == "jvmApiElements" }
+            ?: variants.firstOrNull { it.string("name") == "apiElements" }
+            ?: variants.firstOrNull { it.obj("attributes")?.string("org.jetbrains.kotlin.platform.type") == "jvm" && it.obj("attributes")?.string("org.gradle.usage") == "java-api" }
+            ?: return null
+        val availableAt = variant.obj("available-at")?.let { target ->
+            listOfNotNull(target.string("group"), target.string("module"), target.string("version")).takeIf { it.size == 3 }?.let { Coordinate(it[0], it[1], it[2]) }
+        }
+        val dependencies = variant.array("dependencies").orEmpty().mapNotNull { dependency ->
+            val value = dependency.objectValue ?: return@mapNotNull null
+            val version = value.obj("version")?.string("requires") ?: return@mapNotNull null
+            val group = value.string("group") ?: return@mapNotNull null
+            val module = value.string("module") ?: return@mapNotNull null
+            Coordinate(group, module, version)
+        }
+        return GradleVariant(availableAt, dependencies)
+    }
+    private fun model(coordinate: Coordinate): PomModel? {
+        models[coordinate]?.let { return it }
+        val pom = pom(coordinate) ?: return null
+        val document = runCatching { DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pom.toFile()) }.getOrNull() ?: return null
+        val parent = child(document.getElementsByTagName("parent").item(0), "groupId")?.let { group ->
+            val artifact = child(document.getElementsByTagName("parent").item(0), "artifactId")
+            val version = child(document.getElementsByTagName("parent").item(0), "version")
+            if (artifact == null || version == null) null else model(Coordinate(group, artifact, version))
+        }
+        val group = child(document.documentElement, "groupId") ?: parent?.coordinate?.group ?: return null
+        val artifact = child(document.documentElement, "artifactId") ?: return null
+        val version = child(document.documentElement, "version") ?: parent?.coordinate?.version ?: return null
+        val effective = Coordinate(group, artifact, version)
+        val properties = parent?.properties.orEmpty().toMutableMap()
+        parent?.coordinate?.let { parentCoordinate ->
+            properties["parent.groupId"] = parentCoordinate.group; properties["parent.artifactId"] = parentCoordinate.artifact; properties["parent.version"] = parentCoordinate.version
+            properties["project.parent.groupId"] = parentCoordinate.group; properties["project.parent.artifactId"] = parentCoordinate.artifact; properties["project.parent.version"] = parentCoordinate.version
+        }
+        fun aliases(prefix: String, value: Coordinate) { properties["$prefix.groupId"] = value.group; properties["$prefix.artifactId"] = value.artifact; properties["$prefix.version"] = value.version }
+        aliases("project", effective); aliases("pom", effective)
+        document.getElementsByTagName("properties").item(0)?.childNodes?.let { nodes ->
+            for (i in 0 until nodes.length) nodes.item(i).takeIf { it.nodeType == org.w3c.dom.Node.ELEMENT_NODE }?.let { properties[it.nodeName] = it.textContent.trim().expand(properties) }
+        }
+        val managed = parent?.managed.orEmpty() + dependencyVersions(document, properties)
+        val dependencies = directDependencies(document, properties, managed)
+        return PomModel(effective, properties, managed, dependencies).also { models[coordinate] = it; models[effective] = it }
+    }
+    private fun directDependencies(document: org.w3c.dom.Document, properties: Map<String, String>, managed: Map<String, String>): List<Coordinate> =
+        (0 until document.getElementsByTagName("dependency").length).mapNotNull { index ->
+            val node = document.getElementsByTagName("dependency").item(index)
+            if (node.parentNode?.parentNode?.nodeName != "project") return@mapNotNull null
+            fun value(name: String) = child(node, name)?.expand(properties)
+            val scope = value("scope") ?: "compile"
+            if (scope in setOf("test", "provided", "system", "import") || value("optional") == "true") null else {
+                val group = value("groupId"); val artifact = value("artifactId"); val version = value("version") ?: managed["$group:$artifact"]
+                if (group == null || artifact == null || version == null || listOf(group, artifact, version).any { '$' in it }) null else Coordinate(group, artifact, version)
+            }
+        }
+    private fun child(node: org.w3c.dom.Node?, name: String): String? = node?.childNodes?.let { nodes -> (0 until nodes.length).map(nodes::item).firstOrNull { it.nodeName == name }?.textContent?.trim() }
+    private fun dependencyVersions(document: org.w3c.dom.Document, properties: Map<String, String>): Map<String, String> = buildMap {
+        document.getElementsByTagName("dependencyManagement").item(0)?.let { management ->
+            val dependencies = management.childNodes
+            for (i in 0 until dependencies.length) {
+                val container = dependencies.item(i)
+                if (container.nodeName != "dependencies") continue
+                for (j in 0 until container.childNodes.length) {
+                    val dependency = container.childNodes.item(j)
+                    if (dependency.nodeName != "dependency") continue
+                    fun value(name: String) = dependency.childNodes.let { children -> (0 until children.length).map(children::item).firstOrNull { it.nodeName == name }?.textContent?.trim()?.expand(properties) }
+                    val group = value("groupId"); val artifact = value("artifactId"); val version = value("version")
+                    if (group != null && artifact != null && version != null) put("$group:$artifact", version)
+                }
+            }
+        }
+    }
+    private fun packaging(pom: Path) = runCatching { val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pom.toFile()); doc.getElementsByTagName("packaging").item(0)?.textContent?.trim() ?: "jar" }.getOrDefault("jar")
+    private fun String.expand(properties: Map<String, String>) = replace(Regex("\\$\\{([^}]+)}")) { properties[it.groupValues[1]] ?: it.value }
+}
+
+private fun execute(command: List<String>) { val code = ProcessBuilder(command).inheritIO().start().waitFor(); check(code == 0) { "command failed ($code): ${command.joinToString(" ")}" } }
+private fun color(value: String, code: String): String = if (System.getenv("NO_COLOR") == null && System.getenv("TERM") !in setOf(null, "", "dumb")) "\u001B[${code}m$value\u001B[0m" else value
+private class DaemonUnavailable(message: String) : RuntimeException(message)
+private fun kotlinc() = System.getenv("KOTLINC") ?: executable("kotlinc")
+private fun java() = System.getenv("JAVA") ?: executable("java")
+private fun executable(name: String) = System.getenv("PATH").split(File.pathSeparator).map { Path.of(it, name) }.firstOrNull(Files::isExecutable)?.toString() ?: error("$name not found on PATH")
+private fun kotlinLib(): Path { val compiler = Path.of(kotlinc()).toRealPath(); return listOf(compiler.parent.parent.resolve("lib"), compiler.parent.parent.resolve("libexec/lib"), compiler.parent.resolve("../lib").normalize()).firstOrNull { it.resolve("kotlin-compiler.jar").exists() } ?: error("could not locate Kotlin libraries beside $compiler") }
+private fun kotlinStdlib(): Path = kotlinLib().resolve("kotlin-stdlib.jar")
+private fun compilerPlugin(name: String): Path {
+    val file = when (name) { "serialization" -> "kotlinx-serialization-compiler-plugin.jar"; "allopen" -> "allopen-compiler-plugin.jar"; else -> error("unknown compilerPlugin '$name'") }
+    return kotlinLib().resolve(file).takeIf(Path::exists) ?: error("compilerPlugin '$name' requires $file in ${kotlinLib()}")
+}
+private fun selectJdk(module: Module): Path {
+    val target = module.jvmTarget.toIntOrNull() ?: 8
+    val configured = module.jdkHome ?: System.getenv("JAVA_HOME")?.let(Path::of) ?: Path.of(java()).toRealPath().parent.parent
+    val configuredMajor = jdkMajor(configured)
+    val home = if (configuredMajor >= target) configured else homebrewJdk(target) ?: configured
+    require(Files.isExecutable(home.resolve("bin/java")) && Files.isExecutable(home.resolve("bin/javac"))) { "${module.name}: jdkHome must contain bin/java and bin/javac: $home" }
+    val major = if (home == configured) configuredMajor else jdkMajor(home)
+    require(major >= target) { "${module.name}: jvmTarget=${module.jvmTarget} requires JDK $target; found JDK $major at $home" }
+    return home.toAbsolutePath().normalize()
+}
+private fun jdkMajor(home: Path): Int {
+    if (!Files.isExecutable(home.resolve("bin/java"))) return 0
+    val version = ProcessBuilder(home.resolve("bin/java").toString(), "-version").redirectErrorStream(true).start().inputStream.bufferedReader().readText()
+    return Regex("version \\\"(\\d+)").find(version)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+}
+private fun homebrewJdk(target: Int): Path? = runCatching {
+    Files.list(Path.of("/opt/homebrew/Cellar/openjdk")).use { versions ->
+        versions.map { it.resolve("libexec/openjdk.jdk/Contents/Home") }.filter { jdkMajor(it) >= target }.findFirst().orElse(null)
+    }
+}.getOrNull()
+private fun delete(path: Path) { if (path.exists()) Files.walk(path).sorted(Comparator.reverseOrder()).forEach(Files::delete) }
