@@ -1,2 +1,8 @@
 .nob/
 .out/
+
+# Local development files
+/app.nob
+/src/
+/workspace.json
+/out/
